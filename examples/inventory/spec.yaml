@@ -1,0 +1,273 @@
+# MTSpec 1.0 — 在庫引当サービス（状態を持つシステムの仕様の例）
+#
+#   Python 実装:      mtspec run examples/inventory/spec.yaml
+#   Node.js 実装:     mtspec run examples/inventory/spec.yaml --command "node examples/inventory/impl.js"
+#   バグ入り実装:     mtspec run examples/inventory/spec.yaml --factory examples.inventory.impl_buggy:Inventory
+mtspec: "1.0"
+id: inventory-reservation
+title: 在庫引当サービス
+version: 1.0.0
+description: >
+  倉庫の在庫を SKU 単位で管理し、受注に対する引当・引当解除・出荷を行う。
+  状態は snapshot 操作で観測する（実在庫 on_hand・引当数 reserved・有効在庫 available）。
+
+target:
+  adapter: python
+  factory: examples.inventory.impl:Inventory
+
+glossary:
+  実在庫 (on_hand): 倉庫に物理的に存在する数量
+  引当数 (reserved): 受注に対して確保済みで、まだ出荷していない数量
+  有効在庫 (available): 実在庫 − 引当数。新たに引当可能な数量
+
+types:
+  Sku: {type: string, pattern: "^SKU-[0-9]{3}$"}
+  Qty: {type: integer, minimum: -10, maximum: 1000}
+  Counts:
+    type: object
+    propertyNames: {pattern: "^SKU-[0-9]{3}$"}
+    additionalProperties: {type: integer}
+
+requirements:
+  - id: REQ-INV-001
+    ears: event-driven
+    text: 入荷を受け付けたとき、システムは当該SKUの実在庫を入荷数だけ増やさなければならない。
+  - id: REQ-INV-002
+    ears: event-driven
+    text: 引当要求を受けたとき、要求数が有効在庫以下であれば、システムは当該SKUの引当数を要求数だけ増やし、引当後の有効在庫を返さなければならない。
+  - id: REQ-INV-003
+    ears: unwanted
+    text: 引当要求数が有効在庫を超える場合、システムは OutOfStockError を送出して引当を拒否しなければならない。
+  - id: REQ-INV-004
+    ears: event-driven
+    text: 引当解除要求を受けたとき、システムは当該SKUの引当数を要求数だけ減らさなければならない。
+  - id: REQ-INV-005
+    ears: event-driven
+    text: 出荷要求を受けたとき、システムは当該SKUの実在庫と引当数をそれぞれ出荷数だけ減らさなければならない。
+  - id: REQ-INV-006
+    ears: unwanted
+    text: 引当数を超える引当解除または出荷が要求された場合、システムは InvalidOperationError を送出して拒否しなければならない。
+  - id: REQ-INV-007
+    ears: unwanted
+    text: 数量が1未満の要求を受けた場合、システムは ValueError を送出して拒否しなければならない。
+  - id: REQ-INV-008
+    ears: ubiquitous
+    text: システムは常に、すべてのSKUについて 0 ≤ 引当数 ≤ 実在庫 を満たさなければならない。
+  - id: REQ-INV-009
+    ears: ubiquitous
+    text: システムは、拒否した要求によって在庫状態を変更してはならない。
+
+operations:
+  receive:
+    summary: 入荷（実在庫を増やす）
+    input: {sku: {$ref: "#/types/Sku"}, qty: {$ref: "#/types/Qty"}}
+    output: {type: "null"}
+    raises: [ValueError]
+    pre:
+      - id: PRE-RCV-1
+        expr: qty >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-INV-007]
+    post:
+      - id: POST-RCV-1
+        expr: state.on_hand[sku] == old.on_hand.get(sku, 0) + qty
+        covers: [REQ-INV-001]
+      - id: POST-RCV-2
+        description: 他のSKUと引当数は変化しない（フレーム条件）
+        expr: same_except(old.on_hand, state.on_hand, sku) and state.reserved == old.reserved
+        covers: [REQ-INV-001]
+
+  reserve:
+    summary: 引当（有効在庫の範囲で確保する）
+    input: {sku: {$ref: "#/types/Sku"}, qty: {$ref: "#/types/Qty"}}
+    output: {type: integer, minimum: 0, description: 引当後の有効在庫}
+    raises: [ValueError, OutOfStockError]
+    pre:
+      - id: PRE-RSV-1
+        expr: qty >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-INV-007]
+      - id: PRE-RSV-2
+        expr: qty <= state.available.get(sku, 0)
+        otherwise: {raises: OutOfStockError}
+        covers: [REQ-INV-003]
+    post:
+      - id: POST-RSV-1
+        expr: state.reserved[sku] == old.reserved.get(sku, 0) + qty
+        covers: [REQ-INV-002]
+      - id: POST-RSV-2
+        expr: state.on_hand == old.on_hand and same_except(old.reserved, state.reserved, sku)
+        covers: [REQ-INV-002]
+      - id: POST-RSV-3
+        expr: result == state.available[sku]
+        covers: [REQ-INV-002]
+
+  release:
+    summary: 引当解除
+    input: {sku: {$ref: "#/types/Sku"}, qty: {$ref: "#/types/Qty"}}
+    output: {type: "null"}
+    raises: [ValueError, InvalidOperationError]
+    pre:
+      - id: PRE-RLS-1
+        expr: qty >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-INV-007]
+      - id: PRE-RLS-2
+        expr: qty <= state.reserved.get(sku, 0)
+        otherwise: {raises: InvalidOperationError}
+        covers: [REQ-INV-006]
+    post:
+      - id: POST-RLS-1
+        expr: state.reserved.get(sku, 0) == old.reserved[sku] - qty
+        covers: [REQ-INV-004]
+      - id: POST-RLS-2
+        expr: state.on_hand == old.on_hand and same_except(old.reserved, state.reserved, sku)
+        covers: [REQ-INV-004]
+
+  ship:
+    summary: 出荷（引当済みの数量を出荷する）
+    input: {sku: {$ref: "#/types/Sku"}, qty: {$ref: "#/types/Qty"}}
+    output: {type: "null"}
+    raises: [ValueError, InvalidOperationError]
+    pre:
+      - id: PRE-SHP-1
+        expr: qty >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-INV-007]
+      - id: PRE-SHP-2
+        expr: qty <= state.reserved.get(sku, 0)
+        otherwise: {raises: InvalidOperationError}
+        covers: [REQ-INV-006]
+    post:
+      - id: POST-SHP-1
+        expr: >
+          state.on_hand[sku] == old.on_hand[sku] - qty
+          and state.reserved.get(sku, 0) == old.reserved[sku] - qty
+        covers: [REQ-INV-005]
+      - id: POST-SHP-2
+        expr: same_except(old.on_hand, state.on_hand, sku) and same_except(old.reserved, state.reserved, sku)
+        covers: [REQ-INV-005]
+
+  snapshot:
+    summary: 在庫状態の参照（観測用・副作用なし）
+    output:
+      type: object
+      required: [on_hand, reserved, available]
+      additionalProperties: false
+      properties:
+        on_hand: {$ref: "#/types/Counts"}
+        reserved: {$ref: "#/types/Counts"}
+        available: {$ref: "#/types/Counts"}
+
+state:
+  observe: snapshot
+  atomic_errors: true
+  invariants:
+    - id: INV-INV-1
+      description: 0 ≤ 引当数 ≤ 実在庫
+      expr: all(0 <= state.reserved.get(s, 0) <= n for s, n in state.on_hand.items())
+      covers: [REQ-INV-008]
+    - id: INV-INV-2
+      description: 引当は実在庫のあるSKUにのみ存在する
+      expr: all(s in state.on_hand for s in state.reserved)
+      covers: [REQ-INV-008]
+    - id: INV-INV-3
+      description: 有効在庫 = 実在庫 − 引当数
+      expr: >
+        set(state.available) == set(state.on_hand)
+        and all(state.available[s] == n - state.reserved.get(s, 0) for s, n in state.on_hand.items())
+      covers: [REQ-INV-002]
+
+examples:
+  - id: EX-INV-001
+    title: 入荷すると実在庫と有効在庫が増える
+    covers: [REQ-INV-001]
+    when: {call: receive, with: {sku: SKU-001, qty: 10}}
+    then:
+      state: {on_hand: {SKU-001: 10}, available: {SKU-001: 10}}
+  - id: EX-INV-002
+    title: 有効在庫の範囲で引当でき、引当後の有効在庫が返る
+    covers: [REQ-INV-002]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 10}}
+    when: {call: reserve, with: {sku: SKU-001, qty: 3}}
+    then:
+      result: 7
+      state: {on_hand: {SKU-001: 10}, reserved: {SKU-001: 3}}
+  - id: EX-INV-003
+    title: 有効在庫を超える引当は拒否される
+    covers: [REQ-INV-003, REQ-INV-009]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 5}}
+    when: {call: reserve, with: {sku: SKU-001, qty: 6}}
+    then:
+      raises: OutOfStockError
+      satisfies:
+        - state.reserved.get('SKU-001', 0) == 0
+  - id: EX-INV-004
+    title: 二重引当の防止（引当済み分は有効在庫に含めない）
+    covers: [REQ-INV-003]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 5}}
+      - {call: reserve, with: {sku: SKU-001, qty: 3}}
+    when: {call: reserve, with: {sku: SKU-001, qty: 3}}
+    then:
+      raises: OutOfStockError
+  - id: EX-INV-005
+    title: 引当解除で引当数が戻る
+    covers: [REQ-INV-004]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 5}}
+      - {call: reserve, with: {sku: SKU-001, qty: 4}}
+    when: {call: release, with: {sku: SKU-001, qty: 1}}
+    then:
+      state: {reserved: {SKU-001: 3}, available: {SKU-001: 2}}
+  - id: EX-INV-006
+    title: 出荷で実在庫と引当数が減る
+    covers: [REQ-INV-005]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 5}}
+      - {call: reserve, with: {sku: SKU-001, qty: 2}}
+    when: {call: ship, with: {sku: SKU-001, qty: 2}}
+    then:
+      state: {on_hand: {SKU-001: 3}, available: {SKU-001: 3}}
+  - id: EX-INV-007
+    title: 引当数を超える出荷は拒否され、状態は変わらない
+    covers: [REQ-INV-006, REQ-INV-009]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 5}}
+      - {call: reserve, with: {sku: SKU-001, qty: 1}}
+    when: {call: ship, with: {sku: SKU-001, qty: 2}}
+    then:
+      raises: InvalidOperationError
+      state: {on_hand: {SKU-001: 5}, reserved: {SKU-001: 1}}
+  - id: EX-INV-008
+    title: 数量0の入荷は ValueError
+    covers: [REQ-INV-007]
+    when: {call: receive, with: {sku: SKU-001, qty: 0}}
+    then:
+      raises: ValueError
+
+properties:
+  - id: PROP-INV-001
+    title: 引当後の有効在庫は「入荷数 − 引当数」
+    covers: [REQ-INV-002, REQ-INV-003]
+    given:
+      - {call: receive, with: {sku: SKU-001, qty: 50}}
+    call: reserve
+    forall:
+      sku: {const: SKU-001}
+      qty: {type: integer, minimum: -2, maximum: 60}
+    expect:
+      - result == 50 - qty
+    runs: 100
+
+sequences:
+  - id: SEQ-INV-001
+    title: 任意の操作列で事後条件・不変条件・エラー時の状態不変を満たす
+    covers: [REQ-INV-008, REQ-INV-009]
+    params:
+      sku: {enum: [SKU-001, SKU-002]}
+      qty: {type: integer, minimum: -1, maximum: 8}
+    length: 25
+    runs: 60

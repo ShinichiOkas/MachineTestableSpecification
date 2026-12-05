@@ -1,0 +1,157 @@
+mtspec: "1.0"
+id: point-account
+title: ポイント口座
+version: 1.0.0
+description: 会員のポイント残高を管理し、ポイントの付与と利用を行う。
+
+target:
+  adapter: python
+  factory: points:PointAccount
+
+constants:
+  MAX_BALANCE: 1000000
+
+requirements:
+  - id: REQ-PT-001
+    ears: event-driven
+    text: ポイント付与を受けたとき、システムは残高を付与数だけ増やさなければならない。
+  - id: REQ-PT-002
+    ears: event-driven
+    text: ポイント利用を受けたとき、利用数が残高以下であれば、システムは残高を利用数だけ減らし、利用後の残高を返さなければならない。
+  - id: REQ-PT-003
+    ears: unwanted
+    text: 利用数が残高を超える場合、システムは InsufficientPointsError を送出しなければならない。
+  - id: REQ-PT-004
+    ears: unwanted
+    text: 付与数または利用数が1未満の場合、システムは ValueError を送出しなければならない。
+  - id: REQ-PT-005
+    ears: unwanted
+    text: 付与によって残高が1,000,000を超える場合、システムは BalanceLimitError を送出しなければならない。
+  - id: REQ-PT-006
+    ears: ubiquitous
+    text: システムは残高を常に0以上1,000,000以下に保たなければならない。
+
+operations:
+  grant:
+    summary: ポイントを付与する
+    input:
+      points: {type: integer}
+    output: {type: "null"}
+    raises: [ValueError, BalanceLimitError]
+    pre:
+      - id: PRE-GRT-1
+        expr: points >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-PT-004]
+      - id: PRE-GRT-2
+        expr: state.balance + points <= MAX_BALANCE
+        otherwise: {raises: BalanceLimitError}
+        covers: [REQ-PT-005]
+    post:
+      - id: POST-GRT-1
+        expr: state.balance == old.balance + points
+        covers: [REQ-PT-001]
+  redeem:
+    summary: ポイントを利用する
+    input:
+      points: {type: integer}
+    output: {type: integer, minimum: 0}
+    raises: [ValueError, InsufficientPointsError]
+    pre:
+      - id: PRE-RDM-1
+        expr: points >= 1
+        otherwise: {raises: ValueError}
+        covers: [REQ-PT-004]
+      - id: PRE-RDM-2
+        expr: points <= state.balance
+        otherwise: {raises: InsufficientPointsError}
+        covers: [REQ-PT-003]
+    post:
+      - id: POST-RDM-1
+        expr: state.balance == old.balance - points and result == state.balance
+        covers: [REQ-PT-002]
+  get_state:
+    summary: 状態を参照する（観測用・副作用なし）
+    output:
+      type: object
+      required: [balance]
+      additionalProperties: false
+      properties:
+        balance: {type: integer}
+
+state:
+  observe: get_state
+  atomic_errors: true
+  invariants:
+    - id: INV-PT-1
+      expr: 0 <= state.balance <= MAX_BALANCE
+      covers: [REQ-PT-006]
+
+examples:
+  - id: EX-PT-001
+    title: 付与すると残高が増える
+    covers: [REQ-PT-001]
+    when: {call: grant, with: {points: 100}}
+    then:
+      state: {balance: 100}
+  - id: EX-PT-002
+    title: 利用すると残高が減り、利用後の残高が返る
+    covers: [REQ-PT-002]
+    given:
+      - {call: grant, with: {points: 100}}
+    when: {call: redeem, with: {points: 30}}
+    then:
+      result: 70
+  - id: EX-PT-003
+    title: 残高ちょうどまで利用できる（境界値）
+    covers: [REQ-PT-002]
+    given:
+      - {call: grant, with: {points: 100}}
+    when: {call: redeem, with: {points: 100}}
+    then:
+      result: 0
+  - id: EX-PT-004
+    title: 残高を1超える利用は拒否され、残高は変わらない（境界値）
+    covers: [REQ-PT-003]
+    given:
+      - {call: grant, with: {points: 100}}
+    when: {call: redeem, with: {points: 101}}
+    then:
+      raises: InsufficientPointsError
+      state: {balance: 100}
+  - id: EX-PT-005
+    title: 0ポイントの付与は ValueError
+    covers: [REQ-PT-004]
+    when: {call: grant, with: {points: 0}}
+    then:
+      raises: ValueError
+  - id: EX-PT-006
+    title: 上限を超える付与は拒否される（境界値）
+    covers: [REQ-PT-005]
+    given:
+      - {call: grant, with: {points: 999999}}
+      - {call: grant, with: {points: 1}, then: {state: {balance: 1000000}}}
+    when: {call: grant, with: {points: 1}}
+    then:
+      raises: BalanceLimitError
+
+properties:
+  - id: PROP-PT-001
+    title: 利用後の残高は「付与数 − 利用数」
+    covers: [REQ-PT-002, REQ-PT-003]
+    given:
+      - {call: grant, with: {points: 500}}
+    call: redeem
+    forall:
+      points: {type: integer, minimum: -5, maximum: 600}
+    expect:
+      - result == 500 - points
+
+sequences:
+  - id: SEQ-PT-001
+    title: 任意の付与・利用の列で不変条件と事後条件を満たす
+    covers: [REQ-PT-006]
+    params:
+      points: {type: integer, minimum: -1, maximum: 400000}
+    length: 20
+    runs: 40

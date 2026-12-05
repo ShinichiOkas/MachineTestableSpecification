@@ -1,0 +1,197 @@
+# MTSpec 1.0 — 注文金額計算（状態を持たない関数の仕様の例）
+#
+#   検証:  mtspec validate examples/pricing/spec.yaml
+#   実行:  mtspec run examples/pricing/spec.yaml
+#   バグ入り実装に対して実行:
+#          mtspec run examples/pricing/spec.yaml --module examples.pricing.impl_buggy
+mtspec: "1.0"
+id: order-pricing
+title: 注文金額計算
+version: 1.0.0
+description: >
+  ECサイトの注文確定時に、小計・会員ランク・クーポン利用有無から
+  割引額・送料・支払金額を算出する。金額はすべて円単位の整数。
+
+target:
+  adapter: python
+  module: examples.pricing.impl
+
+glossary:
+  小計: 商品価格×数量の合計（税込・円）
+  割引額: ランク割引とクーポン割引の合計。ただし小計を上限とする
+  割引後金額: 小計 − 割引額
+
+constants:
+  RANK_RATE_PERCENT: {NONE: 0, SILVER: 5, GOLD: 10}
+  COUPON_AMOUNT: 500
+  FREE_SHIPPING_THRESHOLD: 5000
+  SHIPPING_FEE: 800
+
+types:
+  Rank:
+    enum: [NONE, SILVER, GOLD]
+  Yen:
+    type: integer
+
+requirements:
+  - id: REQ-PRC-001
+    ears: state-driven
+    priority: must
+    text: 会員ランクがGOLDである場合、システムは小計の10%（1円未満切り捨て）をランク割引としなければならない。
+  - id: REQ-PRC-002
+    ears: state-driven
+    priority: must
+    text: 会員ランクがSILVERである場合、システムは小計の5%（1円未満切り捨て）をランク割引としなければならない。
+  - id: REQ-PRC-003
+    ears: state-driven
+    priority: must
+    text: 会員ランクがNONEである場合、システムはランク割引を0円としなければならない。
+  - id: REQ-PRC-004
+    ears: optional
+    priority: must
+    text: クーポンが利用された場合、システムは割引額に500円を加算しなければならない。
+  - id: REQ-PRC-005
+    ears: unwanted
+    priority: must
+    text: 割引額が小計を超える場合、システムは割引額を小計と同額に制限しなければならない。
+  - id: REQ-PRC-006
+    ears: event-driven
+    priority: must
+    text: 割引後金額が5,000円以上のとき、システムは送料を0円とし、それ以外のときは800円としなければならない。
+  - id: REQ-PRC-007
+    ears: ubiquitous
+    priority: must
+    text: システムは支払金額を「小計 − 割引額 + 送料」として算出しなければならない。
+  - id: REQ-PRC-008
+    ears: unwanted
+    priority: must
+    text: 小計が負の値である場合、システムは ValueError を送出して計算を拒否しなければならない。
+
+operations:
+  calc_order_total:
+    summary: 注文の割引額・送料・支払金額を計算する
+    input:
+      subtotal: {$ref: "#/types/Yen"}
+      rank: {$ref: "#/types/Rank"}
+      coupon: {type: boolean}
+    output:
+      type: object
+      required: [discount, shipping, total]
+      additionalProperties: false
+      properties:
+        discount: {type: integer, minimum: 0}
+        shipping: {type: integer, minimum: 0}
+        total: {type: integer, minimum: 0}
+    raises: [ValueError]
+    pre:
+      - id: PRE-PRC-1
+        expr: subtotal >= 0
+        otherwise: {raises: ValueError}
+        covers: [REQ-PRC-008]
+    post:
+      - id: POST-PRC-1
+        description: 割引額 = min(ランク割引 + クーポン割引, 小計)
+        expr: >
+          result.discount == min(subtotal * RANK_RATE_PERCENT[rank] // 100
+          + (COUPON_AMOUNT if coupon else 0), subtotal)
+        covers: [REQ-PRC-001, REQ-PRC-002, REQ-PRC-003, REQ-PRC-004, REQ-PRC-005]
+      - id: POST-PRC-2
+        description: 割引後金額が閾値以上なら送料無料
+        expr: >
+          result.shipping == (0 if subtotal - result.discount >= FREE_SHIPPING_THRESHOLD
+          else SHIPPING_FEE)
+        covers: [REQ-PRC-006]
+      - id: POST-PRC-3
+        expr: result.total == subtotal - result.discount + result.shipping
+        covers: [REQ-PRC-007]
+      - id: POST-PRC-4
+        expr: 0 <= result.discount <= subtotal
+        covers: [REQ-PRC-005]
+
+examples:
+  - id: EX-PRC-001
+    title: GOLD会員は小計の10%引き・送料無料
+    covers: [REQ-PRC-001, REQ-PRC-006]
+    when: {call: calc_order_total, with: {subtotal: 10000, rank: GOLD, coupon: false}}
+    then:
+      result: {discount: 1000, shipping: 0, total: 9000}
+  - id: EX-PRC-002
+    title: SILVER会員の割引は1円未満切り捨て
+    covers: [REQ-PRC-002]
+    when: {call: calc_order_total, with: {subtotal: 1999, rank: SILVER, coupon: false}}
+    then:
+      result: {discount: 99, shipping: 800, total: 2700}
+  - id: EX-PRC-003
+    title: 非会員はランク割引なし
+    covers: [REQ-PRC-003]
+    when: {call: calc_order_total, with: {subtotal: 3000, rank: NONE, coupon: false}}
+    then:
+      result: {discount: 0, shipping: 800, total: 3800}
+  - id: EX-PRC-004
+    title: クーポンで500円引き（ランク割引と合算）
+    covers: [REQ-PRC-004]
+    when: {call: calc_order_total, with: {subtotal: 8000, rank: SILVER, coupon: true}}
+    then:
+      result: {discount: 900, shipping: 0, total: 7100}
+  - id: EX-PRC-005
+    title: 割引額は小計を超えない
+    covers: [REQ-PRC-005]
+    when: {call: calc_order_total, with: {subtotal: 300, rank: NONE, coupon: true}}
+    then:
+      result: {discount: 300, shipping: 800, total: 800}
+  - id: EX-PRC-006
+    title: 割引後ちょうど5,000円は送料無料（境界値）
+    covers: [REQ-PRC-006]
+    when: {call: calc_order_total, with: {subtotal: 5000, rank: NONE, coupon: false}}
+    then:
+      result: {discount: 0, shipping: 0, total: 5000}
+  - id: EX-PRC-007
+    title: 割引後4,999円は送料あり（境界値）
+    covers: [REQ-PRC-006]
+    when: {call: calc_order_total, with: {subtotal: 4999, rank: NONE, coupon: false}}
+    then:
+      result: {discount: 0, shipping: 800, total: 5799}
+  - id: EX-PRC-008
+    title: 送料判定は割引「後」の金額で行う
+    covers: [REQ-PRC-006, REQ-PRC-007]
+    when: {call: calc_order_total, with: {subtotal: 5500, rank: GOLD, coupon: true}}
+    then:
+      result: {discount: 1050, shipping: 800, total: 5250}
+  - id: EX-PRC-009
+    title: 負の小計は拒否
+    covers: [REQ-PRC-008]
+    when: {call: calc_order_total, with: {subtotal: -1, rank: NONE, coupon: false}}
+    then:
+      raises: ValueError
+
+properties:
+  - id: PROP-PRC-001
+    title: すべての入力で契約（事後条件・出力スキーマ）を満たす
+    covers: [REQ-PRC-007]
+    call: calc_order_total
+    runs: 300
+  - id: PROP-PRC-002
+    title: 支払金額は送料以上かつ「小計＋送料」以下
+    covers: [REQ-PRC-005, REQ-PRC-007]
+    call: calc_order_total
+    forall:
+      subtotal: {type: integer, minimum: 0, maximum: 1000000}
+    expect:
+      - result.shipping <= result.total <= subtotal + result.shipping
+  - id: PROP-PRC-003
+    title: GOLD・クーポンなしでは割引額は小計の10%切り捨てに一致
+    covers: [REQ-PRC-001]
+    call: calc_order_total
+    forall:
+      subtotal: {type: integer, minimum: 0, maximum: 1000000}
+      rank: {const: GOLD}
+      coupon: {const: false}
+    expect:
+      - result.discount == subtotal // 10
+  - id: PROP-PRC-004
+    title: 負の小計は常に ValueError
+    covers: [REQ-PRC-008]
+    call: calc_order_total
+    forall:
+      subtotal: {type: integer, minimum: -100000, maximum: -1}
+    runs: 50
